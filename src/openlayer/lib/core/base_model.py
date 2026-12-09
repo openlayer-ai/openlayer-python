@@ -12,6 +12,7 @@ from dataclasses import field, dataclass
 import pandas as pd
 
 from ..tracing import tracer
+from ..utils import json_serialize
 
 
 @dataclass
@@ -44,9 +45,7 @@ class OpenlayerModel(abc.ABC):
     def run_from_cli(self) -> None:
         """Run the model from the command line."""
         parser = argparse.ArgumentParser(description="Run data through a model.")
-        parser.add_argument(
-            "--dataset-path", type=str, required=True, help="Path to the dataset"
-        )
+        parser.add_argument("--dataset-path", type=str, required=True, help="Path to the dataset")
         parser.add_argument(
             "--output-dir",
             type=str,
@@ -96,47 +95,82 @@ class OpenlayerModel(abc.ABC):
 
     def run_batch_from_df(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, dict]:
         """Function that runs the model and returns the result."""
-        # Ensure the 'output' column exists
-        if "output" not in df.columns:
-            df["output"] = None
+        input_columns = list(df.columns)
+        df = df.copy()
 
         # Get the signature of the 'run' method
         run_signature = inspect.signature(self.run)
+        accepts_var_keyword = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in run_signature.parameters.values()
+        )
+        explicit_params = [
+            name
+            for name, param in run_signature.parameters.items()
+            if param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        ]
 
-        for index, row in df.iterrows():
-            # Filter row_dict to only include keys that are valid parameters
-            # for the 'run' method
+        n_rows = len(df)
+        outputs: list = [None] * n_rows
+        extra_columns: Dict[str, list] = {}
+        trace_columns: Dict[str, list] = {}
+
+        for pos, (_, row) in enumerate(df.iterrows()):
             row_dict = row.to_dict()
-            filtered_kwargs = {
-                k: v for k, v in row_dict.items() if k in run_signature.parameters
-            }
+            if accepts_var_keyword:
+                filtered_kwargs = row_dict
+            else:
+                filtered_kwargs = {k: v for k, v in row_dict.items() if k in explicit_params}
 
-            # Call the run method with filtered kwargs
             output = self.run(**filtered_kwargs)
-
-            df.at[index, "output"] = output.output
+            outputs[pos] = json_serialize(output.output)
 
             for k, v in output.other_fields.items():
-                if k not in df.columns:
-                    df[k] = None
-                df.at[index, k] = v
+                if k not in extra_columns:
+                    extra_columns[k] = [df.iloc[i][k] if k in df.columns else None for i in range(n_rows)]
+                extra_columns[k][pos] = json_serialize(v)
 
             trace = tracer.get_current_trace()
             if trace:
                 processed_trace, _ = tracer.post_process_trace(trace_obj=trace)
-                df.at[index, "steps"] = trace.to_dict()
-                if "latency" in processed_trace:
-                    df.at[index, "latency"] = processed_trace["latency"]
-                if "cost" in processed_trace:
-                    df.at[index, "cost"] = processed_trace["cost"]
-                if "tokens" in processed_trace:
-                    df.at[index, "tokens"] = processed_trace["tokens"]
-                if "context" in processed_trace:
-                    df.at[index, "context"] = processed_trace["context"]
+                trace_updates = {"steps": json_serialize(trace.to_dict())}
+                for trace_key in ("latency", "cost", "tokens", "context"):
+                    if trace_key in processed_trace:
+                        trace_updates[trace_key] = processed_trace[trace_key]
+                for trace_key, trace_val in trace_updates.items():
+                    if trace_key not in trace_columns:
+                        trace_columns[trace_key] = [
+                            df.iloc[i][trace_key] if trace_key in df.columns else None for i in range(n_rows)
+                        ]
+                    trace_columns[trace_key][pos] = trace_val
 
-        config = {
+        def _to_series(col_values: list) -> pd.Series:
+            has_nested = any(isinstance(v, (list, dict, tuple)) for v in col_values)
+            return pd.Series(
+                col_values,
+                index=df.index,
+                dtype=object if has_nested else None,
+            )
+
+        df["output"] = _to_series(outputs)
+        for col_name, col_values in extra_columns.items():
+            df[col_name] = _to_series(col_values)
+        for col_name, col_values in trace_columns.items():
+            df[col_name] = _to_series(col_values)
+
+        if accepts_var_keyword:
+            input_var_names = list(
+                dict.fromkeys(explicit_params + [c for c in input_columns if c not in explicit_params])
+            )
+        else:
+            input_var_names = explicit_params
+
+        config: Dict[str, Any] = {
             "outputColumnName": "output",
-            "inputVariableNames": list(run_signature.parameters.keys()),
+            "inputVariableNames": input_var_names,
             "metadata": {
                 "output_timestamp": time.time(),
             },
@@ -176,7 +210,7 @@ class OpenlayerModel(abc.ABC):
         # Write the config to a json file
         config_path = os.path.join(output_dir, "config.json")
         with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4)
+            json.dump(json_serialize(config), f, indent=4, allow_nan=False)
 
         # Write the DataFrame to the file based on the specified format
         if fmt == "csv":
