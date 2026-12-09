@@ -12,6 +12,8 @@ from dataclasses import field, asdict, dataclass
 
 import pandas as pd
 
+from ..utils import json_serialize
+
 
 @dataclass
 class MetricReturn:
@@ -100,7 +102,7 @@ class MetricRunner:
             type=str,
             required=False,
             default="",
-            help="The name of the dataset to compute the metric on. Runs on all " "datasets if not provided.",
+            help="The name of the dataset to compute the metric on. Runs on all datasets if not provided.",
         )
 
         # Parse the arguments
@@ -205,7 +207,7 @@ class MetricRunner:
         if dataset.data_format == "csv":
             dataset.df.to_csv(data_path, index=False)
         elif dataset.data_format == "json":
-            dataset.df.to_json(data_path, orient="records", indent=4, index=False)
+            dataset.df.to_json(data_path, orient="records", indent=4)
         else:
             raise ValueError("Unsupported format. Please choose 'csv' or 'json'.")
 
@@ -231,7 +233,7 @@ class BaseMetric(abc.ABC):
         for dataset in datasets:
             # Check if the metric has already been computed
             if os.path.exists(os.path.join(dataset.output_path, "metrics", f"{self.key}.json")):
-                print(f"Metric ({self.key}) already computed on {dataset.name}. " "Skipping.")
+                print(f"Metric ({self.key}) already computed on {dataset.name}. Skipping.")
                 continue
 
             try:
@@ -264,13 +266,13 @@ class BaseMetric(abc.ABC):
         # Create the directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
 
-        # Turn the metric return to a dict
+        # Turn the metric return to a JSON-safe dict (handling NumPy/pandas types & NaN/Inf)
         metric_return_dict = asdict(metric_return)
-        # Convert the set to a list
         metric_return_dict["added_cols"] = list(metric_return.added_cols)
+        serialized_metric = json_serialize(metric_return_dict)
 
         with open(os.path.join(output_dir, f"{self.key}.json"), "w", encoding="utf-8") as f:
-            json.dump(metric_return_dict, f, indent=4)
+            json.dump(serialized_metric, f, indent=4, allow_nan=False)
         print(f"Metric ({self.key}) value written to {output_dir}/{self.key}.json")
 
     def run(self) -> None:

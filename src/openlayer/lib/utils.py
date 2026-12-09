@@ -3,9 +3,12 @@ Openlayer SDK.
 """
 
 import json
+import math
 import os
 from typing import Any, Optional
 
+import numpy as np
+import pandas as pd
 import yaml
 
 
@@ -40,36 +43,47 @@ def json_serialize(data):
     """
     Recursively attempts to convert data into JSON-serializable formats.
     """
-    if isinstance(data, (str, int, float, bool, type(None))):
-        return data  # Already JSON-serializable
-    elif isinstance(data, dict):
+    if data is None or data is pd.NA or data is pd.NaT:
+        return None
+    if isinstance(data, (bool, np.bool_)):
+        return bool(data)
+    if isinstance(data, (int, np.integer)):
+        return int(data)
+    if isinstance(data, (float, np.floating)):
+        val = float(data)
+        return val if math.isfinite(val) else None
+    if isinstance(data, str):
+        return data
+    if isinstance(data, np.ndarray):
+        return [json_serialize(item) for item in data.tolist()]
+    if isinstance(data, dict):
         return {k: json_serialize(v) for k, v in data.items()}
-    elif isinstance(data, list):
+    if isinstance(data, list):
         return [json_serialize(item) for item in data]
-    elif isinstance(data, tuple):
+    if isinstance(data, tuple):
         return tuple(json_serialize(item) for item in data)
-    elif isinstance(data, type):
+    if isinstance(data, type):
         # Handle model classes/metaclasses
         return str(data.__name__ if hasattr(data, "__name__") else data)
-    elif hasattr(data, "to_dict") and callable(getattr(data, "to_dict")):
+    if hasattr(data, "to_dict") and callable(getattr(data, "to_dict")):
         # Handle objects with to_dict method (e.g., Attachment)
         try:
             return json_serialize(data.to_dict())
         except Exception:
             return str(data)
-    elif hasattr(data, "model_dump") and callable(getattr(data, "model_dump")):
+    if hasattr(data, "model_dump") and callable(getattr(data, "model_dump")):
         # Handle Pydantic model instances
         try:
             return json_serialize(data.model_dump())
         except Exception:
             return str(data)
-    else:
-        # Fallback: Convert to string if not serializable
-        try:
-            json.dumps(data)
-            return data  # Data was serializable
-        except TypeError:
-            return str(data)  # Not serializable, convert to string
+
+    # Fallback: Convert to string if not serializable
+    try:
+        json.dumps(data, allow_nan=False)
+        return data  # Data was serializable
+    except (TypeError, ValueError):
+        return str(data)  # Not serializable, convert to string
 
 
 def safe_serialize_raw_output(response: Any) -> Any:
