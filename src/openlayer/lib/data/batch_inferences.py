@@ -47,7 +47,15 @@ def upload_batch_inferences(
         # on that extension when it reads the batch back — so a CSV has to be
         # converted here rather than uploaded as-is.
         if dataset_df is None:
-            dataset_df = pd.read_csv(dataset_path)
+            id_column = config.get("inference_id_column_name")
+            if id_column:
+                # Keep IDs out of pandas' numeric and missing-value inference (e.g. "0012" and "NA").
+                # Wrap only this column so other columns retain their normal CSV parsing.
+                dataset_df = pd.read_csv(dataset_path, converters={id_column: lambda value: (value,)})
+                if id_column in dataset_df:
+                    dataset_df[id_column] = dataset_df[id_column].map(lambda cell: cell[0] or None)
+            else:
+                dataset_df = pd.read_csv(dataset_path)
 
         temp_file_path = f"{tmp_dir}/dataset.arrow"
         pa_table = pa.Table.from_pandas(dataset_df)
